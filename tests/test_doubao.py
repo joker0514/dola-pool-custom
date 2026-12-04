@@ -140,6 +140,7 @@ class _FakeDP:
         self._real = doubao_site.load()
         self.script = script               # [(需要先回几次, 文本, buttons)]
         self.vid_after = vid_after
+        self.initial_requests: list[dict] = []
         self.replies: list[str] = []
         self.reply_payloads: list[dict] = []
         self.reply_images: list[list] = []
@@ -152,6 +153,7 @@ class _FakeDP:
 
     def submit_chat_completion(self, *a, **k):
         if not k.get("conversation_id"):          # 首条：新建会话、提交生成
+            self.initial_requests.append(k)
             return types.SimpleNamespace(error="", error_code="", conversation_id="conv1")
         # 会话里的回话：按真实请求体走一遍 payload_hook，记下最终发出去的文字和是否带视频技能
         payload = {"messages": [{"content_block": [self._real.build_text_block(
@@ -221,7 +223,7 @@ class _FakeDP:
         return Path(path)
 
 
-def _gen(monkeypatch, tmp_path, dp, model="doubao-seedance-2.0-mini", duration=5, **kwargs):
+def _gen(monkeypatch, tmp_path, dp, model="doubao-seedance-2.0-mini", duration=5, *, prompt="x", **kwargs):
     import doubao_gen
     state = tmp_path / "cookie_state.json"
     state.write_text(json.dumps({"cookies_list": [{"name": "sessionid", "value": "s", "domain": ".doubao.com"}],
@@ -231,8 +233,29 @@ def _gen(monkeypatch, tmp_path, dp, model="doubao-seedance-2.0-mini", duration=5
     monkeypatch.setattr(doubao_gen.time, "sleep", lambda *_a: None)
     monkeypatch.setattr(doubao_gen, "_media_duration", lambda _p: 5.05)
     return doubao_gen.generate_doubao_video(
-        account="d1", prompt="x", ratio="16:9", duration=duration, model=model,
+        account="d1", prompt=prompt, ratio="16:9", duration=duration, model=model,
         cookie_state_path=state, output_dir=tmp_path, **kwargs)
+
+
+@pytest.mark.parametrize("existing_suffix", [False, True])
+def test_first_video_request_preserves_script_and_appends_direct_generation_suffix(monkeypatch, tmp_path, existing_suffix):
+    from doubao_gen import DIRECT_VIDEO_SUFFIX
+
+    original = "第一镜：镜头缓慢推进。\n\n第二镜：展示商品细节。"
+    expected = f"{original}\n\n{DIRECT_VIDEO_SUFFIX}"
+    prompt = expected.replace("\n", "\r\n") if existing_suffix else original
+    dp = _FakeDP([], vid_after=0)
+
+    _gen(monkeypatch, tmp_path, dp, prompt=prompt)
+
+    assert len(dp.initial_requests) == 1
+    request = dp.initial_requests[0]
+    assert request["prompt"] == (prompt if existing_suffix else expected)
+    assert request["video_ability"] is True
+    payload, _, _ = dp.build_payload([], request["prompt"], {"fp": "test"},
+                                     request["duration"], request["model"], request["ratio"])
+    ability = json.loads(payload["chat_ability"]["ability_param"])
+    assert ability["input_box_content"]["user_input_content"] == request["prompt"]
 
 
 def test_flow_confirm_then_paid_then_video(monkeypatch, tmp_path):

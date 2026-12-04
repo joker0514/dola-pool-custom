@@ -48,6 +48,41 @@ const dialogText=(parts,...values)=>parts.reduce((s,p,i)=>s+p+(values[i]||''),''
     subprocess.run([node, "-e", script], check=True, capture_output=True, timeout=15)
 
 
+def test_task_table_renders_image_results_and_video_controls_separately():
+    html = (ROOT / "web/index.html").read_text(encoding="utf-8")
+    handlers = re.search(r"async function loadTasks\(\).*?(?=\nfunction refThumbs)", html, re.S)[0]
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node required")
+    script = """
+const assert=require('assert');
+const result={};
+let TASK_MAP={}, SEARCH={};
+const api=async()=>({tasks:[
+  {id:'img_first',kind:'image',model:'doubao-seedream-5.5',status:'completed',image_files:['img_demo.png']},
+  {id:'video_second',duration:10,status:'failed'},
+  {id:'img_failed',kind:'image',model:'doubao-seedream-5.5',status:'failed'},
+]});
+const table=(headers,rows)=>{result.rows=rows;return '';};
+const q=()=>({}), searchQS=()=>'', esc=String, noTr=String;
+const selPrune=()=>{}, selUpdate=()=>{}, selBox=()=>'', selAllBox=()=>'';
+const refCell=()=>'', accChain=()=>'', costCell=()=>'', fmt=()=>'';
+const queueNote=()=>'', recoverNote=()=>'', upstreamNote=()=>'', attemptHistory=()=>'', retryOfNote=()=>'';
+const taskVideoCell=t=>{assert.equal(t.id,'video_second');return 'video controls';};
+""" + handlers + """
+loadTasks().then(()=>{
+  const [image,video,failedImage]=result.rows;
+  assert.match(image[5],/doubao-seedream-5[.]5/);
+  assert.ok(image[9].includes('href="/videos/img_demo.png"'));
+  assert.match(video[5],/^10/);
+  assert.equal(video[9],'video controls');
+  assert.match(video[6], /toggleTaskMenu/);
+  assert.doesNotMatch(failedImage[6], /toggleTaskMenu/);
+}).catch(e=>{console.error(e);process.exit(1)});
+"""
+    subprocess.run([node, "-e", script], check=True, capture_output=True, timeout=15)
+
+
 def test_internal_upload_timeout_keeps_reason_and_note(tmp_path, monkeypatch):
     import server
     import store

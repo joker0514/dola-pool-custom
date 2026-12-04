@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.exception_handlers import http_exception_handler
@@ -50,6 +50,7 @@ import runtime_settings
 import object_storage
 import threading
 import video_link
+import windows_service
 from prompt_context import dispatch_prompt, reference_supplement
 from add_account import add_account_flow
 from apple_login import AppleLoginControl, apple_login_flow
@@ -259,6 +260,17 @@ def _task_videos(row: dict) -> list[dict]:
     except (TypeError, ValueError):
         return []
     return [item for item in videos if isinstance(item, dict) and item.get("video_url")] if isinstance(videos, list) else []
+
+
+def _task_image_files(row: dict) -> list[str]:
+    try:
+        names = json.loads(row.get("image_files") or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(names, list):
+        return []
+    return [name for name in names if isinstance(name, str) and name.startswith("img_")
+            and "/" not in name and "\\" not in name]
 
 
 async def _completion_fields(task_id: str, result: dict, duration, ratio) -> dict:
@@ -1536,6 +1548,7 @@ async def resume_incomplete_tasks():
     # 停服务时浏览器和本进程一起收到 SIGTERM：先置位，页面随之报的错按中断处理
     service_state.install_signal_marker()
     open_thread_pool()
+    store.interrupt_image_tasks()
     _load_responder()
     work_reply.apply_saved(store.get_setting(WORK_15S_KEY), store.get_setting(WORK_15S_CONCURRENCY_KEY))
     for problem in runtime_settings.apply_saved(store.get_setting(runtime_settings.STORE_KEY)):
@@ -1735,7 +1748,7 @@ def _prune_downloads() -> dict:
 
 
 def _maintenance() -> None:
-    """保留期清理：删过期任务记录 + 对应视频文件，再 VACUUM 还盘。
+    """保留期清理：删过期任务记录和对应生成文件，再 VACUUM 还盘。
 
     目的：tasks.db 和 downloads/ 都不能无限增长 —— 2026-09-22 就是库被撑到 587MB
     把面板接口顶成 MemoryError 的。
@@ -1746,8 +1759,9 @@ def _maintenance() -> None:
         delete_reference_thumbnails(_task_reference_thumbs(row.get("reference_thumbs")))
         cleanup_local_references(_task_reference_list(row))
         urls = [row.get("video_url")] + [item["video_url"] for item in _task_videos(row)]
-        for url in set(filter(None, urls)):
-            target = Path(config.DOWNLOAD_DIR) / Path(url).name
+        names = {Path(url).name for url in urls if url} | set(_task_image_files(row))
+        for name in names:
+            target = Path(config.DOWNLOAD_DIR) / name
             try:
                 if target.is_file():
                     target.unlink()
@@ -1759,7 +1773,7 @@ def _maintenance() -> None:
         store.vacuum()
     stats = store.storage_stats()
     print(
-        "[maint] 清理 %d 条过期任务（保留 %s 天）/ %d 个视频文件，"
+        "[maint] 清理 %d 条过期任务（保留 %s 天）/ %d 个生成文件，"
         "库 %.1f MB / 共 %d 条" % (len(removed), config.TASK_RETENTION_DAYS, files,
                                    stats["db_bytes"] / 1048576, stats["tasks"]),
         flush=True,
@@ -1933,7 +1947,8 @@ def _check_prompt_encoding(prompt):
 
 
 async def _submit_task(client, model, prompt, ratio, duration, reference_images,
-                       reference_source=None, resolution=None, size=None, execution_mode="auto", video_count=1):
+                       reference_source=None, resolution=None, size=None, execution_mode="auto", video_count=1,
+                       *, preserve_retry_references=False):
     """公共受理逻辑：校验模型/时长/账号池 -> 入队 -> 后台跑，返回 TaskResponse。"""
     _check_prompt_encoding(prompt)
     count_error = work_reply.work_count_error(model, duration, execution_mode, video_count)
@@ -1993,6 +2008,7 @@ async def _submit_task(client, model, prompt, ratio, duration, reference_images,
         reference_images = await asyncio.to_thread(materialize_data_urls, reference_images)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    _require_accepting_generation(None if preserve_retry_references else reference_images)
     # 账号暂时忙时允许任务进入 queued，由 BrowserPool 的全局并发控制实际排队。
     # 只有明确全部达到每日上限/积分不足时才立即拒绝。
     weekly = work_reply.uses_work_mode(model, duration, execution_mode) and not sites.is_doubao_model(model)
@@ -2165,12 +2181,62 @@ async def _update_loop() -> None:
             print(f"[update] 巡检失败: {exc}", flush=True)
 
 
-def _require_owner(x_admin_key: str | None) -> str:
+def _require_owner(x_admin_key: str | None, message: str = "只有 owner 账号可以更新版本") -> str:
     _admin_auth(x_admin_key)
     session = ADMIN_SESSIONS.get(x_admin_key or "") or {}
     if session.get("role") != "owner":
-        raise HTTPException(403, "只有 owner 账号可以更新版本")
+        raise HTTPException(403, message)
     return session.get("username") or "owner"
+
+
+def _require_accepting_generation(references=None) -> None:
+    if getattr(app.state, "windows_service_stopping", False):
+        if references:
+            cleanup_local_references(references)
+        raise HTTPException(503, "后台服务正在停止")
+
+
+def _require_windows_service(x_admin_key: str | None) -> str:
+    _require_owner(x_admin_key, "只有主管理员可以管理 Windows 后台服务")
+    launcher = getattr(app.state, "windows_service_launcher", None)
+    if not launcher:
+        raise HTTPException(409, "当前服务未通过 Windows 本地启动任务运行")
+    return launcher
+
+
+async def _windows_startup_setting(launcher: str, enabled: bool | None = None) -> dict:
+    try:
+        autostart = await asyncio.to_thread(windows_service.login_autostart, launcher, enabled)
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(f"[windows-service] 无法读取或修改启动任务: {exc}", flush=True)
+        raise HTTPException(503, "无法读取或修改 Windows 启动任务，请检查任务计划程序中的 DolaPoolLocal") from exc
+    return {"autostart": autostart}
+
+
+class WindowsServiceSettings(BaseModel):
+    autostart: bool
+
+
+@app.get("/api/admin/settings/windows-service")
+async def admin_windows_service(x_admin_key: str | None = Header(default=None)):
+    return await _windows_startup_setting(_require_windows_service(x_admin_key))
+
+
+@app.patch("/api/admin/settings/windows-service")
+async def admin_windows_service_update(body: WindowsServiceSettings, x_admin_key: str | None = Header(default=None)):
+    return await _windows_startup_setting(_require_windows_service(x_admin_key), body.autostart)
+
+
+@app.post("/api/admin/settings/windows-service/stop")
+async def admin_windows_service_stop(background_tasks: BackgroundTasks, x_admin_key: str | None = Header(default=None)):
+    _require_windows_service(x_admin_key)
+    if getattr(app.state, "windows_service_stopping", False):
+        return {"stopping": True}
+    if store.storage_stats()["running"] or _update_busy()["jobs"] or store.upscale_unfinished():
+        raise HTTPException(409, "还有任务正在排队或处理，请等任务结束后再停止后台服务")
+    app.state.windows_service_stopping = True
+    background_tasks.add_task(app.state.windows_service_shutdown)
+    return {"stopping": True}
 
 
 async def _update_payload(force: bool = False) -> dict:
@@ -2837,6 +2903,8 @@ async def _generate_images(client, raw: dict) -> dict:
     root = None
     paths: list[str] = []
     job_id = "img_" + uuid.uuid4().hex[:16]
+    _require_accepting_generation()
+    store.create_image_task(job_id, req.model, req.prompt, client.get("api_key_name") or "")
     try:
         if refs:
             try:
@@ -2845,11 +2913,15 @@ async def _generate_images(client, raw: dict) -> dict:
             except ValueError as exc:
                 raise HTTPException(422, str(exc)) from exc
             root, paths = await download_reference_images(refs, job_id)
+            thumbs = await asyncio.to_thread(save_reference_thumbnails, paths, job_id)
+            if thumbs:
+                store.update_image_task(job_id, reference_thumbs=json.dumps(thumbs))
         started = time.time()
         try:
             result = await asyncio.wait_for(pool.generate_image(
                 req.prompt, req.model, ratio=req.ratio, size=req.size, n=req.n,
                 reference_image_paths=paths or None,
+                on_account_try=lambda account: store.update_image_task(job_id, account=account),
                 deadline=time.time() + config.IMAGE_REQUEST_TIMEOUT), timeout=config.IMAGE_REQUEST_TIMEOUT + 60)
         except asyncio.TimeoutError:
             raise HTTPException(504, f"生图超时（{config.IMAGE_REQUEST_TIMEOUT} 秒）")
@@ -2857,9 +2929,20 @@ async def _generate_images(client, raw: dict) -> dict:
             raise
         except Exception as exc:
             raise HTTPException(502, failure_text.summarize(str(exc))) from exc
+        response = _image_response(result, req.response_format)
+        files = [Path(item["local_path"]).name for item in result.get("images") or []]
+        store.update_image_task(job_id, status="completed", account=result.get("account"),
+                                image_files=json.dumps(files), finished_at=time.time())
         print(f"[image] {client.get('api_key_name') or ''} {req.model} → {result.get('account')} "
               f"{len(result.get('images') or [])} 张，{time.time() - started:.1f}s", flush=True)
-        return _image_response(result, req.response_format)
+        return response
+    except asyncio.CancelledError:
+        store.update_image_task(job_id, status="failed", error="生图任务中断", finished_at=time.time())
+        raise
+    except Exception as exc:
+        error = str(exc.detail) if isinstance(exc, HTTPException) else redact_error(exc, limit=2000)
+        store.update_image_task(job_id, status="failed", error=error, finished_at=time.time())
+        raise
     finally:
         if root:
             shutil.rmtree(root, ignore_errors=True)
@@ -3085,6 +3168,7 @@ async def health():
         "available": pool.available,
         "pending_tasks": store.pending_task_count(),
         "max_pending_tasks": config.MAX_PENDING_TASKS,
+        "windows_service": bool(getattr(app.state, "windows_service_launcher", None)),
     }
 
 
@@ -3861,6 +3945,7 @@ async def admin_test_generate(name: str, body: TestGenRequest,
         references = await asyncio.to_thread(materialize_data_urls, references)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    _require_accepting_generation(references)
     task_id = "test_" + uuid.uuid4().hex
     TEST_JOBS[task_id] = {
         "account": name,
@@ -4025,7 +4110,7 @@ async def admin_task_retry(task_id: str, x_admin_key: str | None = Header(defaul
         int(row.get("duration") or 10), _task_reference_list(row),
         reference_source=row.get("reference_source") or None,
         resolution=row.get("requested_resolution") or None, execution_mode=mode,
-        video_count=int(row.get("video_count") or 1))
+        video_count=int(row.get("video_count") or 1), preserve_retry_references=True)
     store.update(resp.id, retry_of=task_id)
     print(f"[retry] {task_id} → {resp.id}（{user}）", flush=True)
     return {"ok": True, "task_id": resp.id, "retry_of": task_id}
@@ -4802,7 +4887,13 @@ async def admin_tasks(limit: int | None = None, q: str = "", x_admin_key: str | 
         limit = max(config.PANEL_TASK_LIMIT, 200) if q.strip() else config.PANEL_TASK_LIMIT
     limit = min(max(limit, 1), 1000)
     tasks = store.search_tasks(q, limit) if q.strip() else store.recent_tasks(limit)
+    tasks += store.search_image_tasks(q, limit)
+    tasks = sorted(tasks, key=lambda t: t.get("created_at") or 0, reverse=True)[:limit]
     for t in tasks:
+        if t.get("kind") == "image":
+            t["site"] = sites.DOUBAO
+            t["image_files"] = _task_image_files(t)
+            continue
         # 任务列表显示实际账号所属站点。历史任务里模型名可能仍是 seedance-*，
         # 仅看模型前缀会把豆包 Cookie 任务误标成 dola。
         account = str(t.get("account") or "").strip()
@@ -4881,10 +4972,11 @@ async def admin_videos(limit: int | None = None, q: str = "", x_admin_key: str |
 
 
 def _delete_task_files_and_record(row: dict) -> None:
-    """删一条任务：视频文件 + 参考图缩略图 + 任务记录。"""
+    """删一条任务：生成文件、参考图缩略图和任务记录。"""
     urls = [row.get("video_url")] + [item["video_url"] for item in _task_videos(row)]
-    for url in set(filter(None, urls)):
-        local = Path(config.DOWNLOAD_DIR) / Path(url).name
+    names = {Path(url).name for url in urls if url} | set(_task_image_files(row))
+    for name in names:
+        local = Path(config.DOWNLOAD_DIR) / name
         try:
             if local.exists():
                 local.unlink()
@@ -4896,9 +4988,12 @@ def _delete_task_files_and_record(row: dict) -> None:
         except OSError:
             pass
     delete_reference_thumbnails(_task_reference_thumbs(row.get("reference_thumbs")))
-    cleanup_local_references(_task_reference_list(row))
-    store.delete_task(row["id"])
-    _remove_stored([row])
+    if row.get("kind") == "image":
+        store.delete_image_task(row["id"])
+    else:
+        cleanup_local_references(_task_reference_list(row))
+        store.delete_task(row["id"])
+        _remove_stored([row])
 
 
 @app.delete("/api/admin/videos/{task_id}")
@@ -4914,11 +5009,11 @@ async def admin_video_delete(task_id: str, x_admin_key: str | None = Header(defa
 
 @app.post("/api/admin/tasks/delete-batch")
 async def admin_task_delete_batch(body: BatchIds, x_admin_key: str | None = Header(default=None)):
-    """勾选多条任务一起删（连同视频文件）。排队中 / 生成中的跳过：还在跑，删了上游照样扣点、出片没处放。"""
+    """批量删除已结束任务及其生成文件。"""
     _admin_auth(x_admin_key)
     deleted, skipped = [], []
     for task_id in dict.fromkeys(body.ids):
-        row = store.get(task_id)
+        row = store.get(task_id) or store.get_image_task(task_id)
         if not row:
             skipped.append(f"{task_id}（不存在）")
         elif row.get("status") in ("queued", "processing") or task_id in RESUMING or task_id in RECOVERING:

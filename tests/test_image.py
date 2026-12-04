@@ -54,7 +54,7 @@ def _creation(key, *, final=True):
 
 def test_image_models_and_ratio_mapping():
     assert sites.image_spec("DOUBAO_SEEDREAM_5.0_FLASH") == ("doubao", "Seedream 5.0 Flash", sites.DOUBAO_IMAGE_RATIOS)
-    assert set(sites.IMAGE_MODELS) == {"doubao-seedream-5.0-flash", "doubao-seedream-5.0-pro",
+    assert set(sites.IMAGE_MODELS) == {"doubao-seedream-5.5", "doubao-seedream-5.0-flash", "doubao-seedream-5.0-pro",
                                        "doubao-seedream-4.5", "doubao-seedream-4.0"}
     # 不接 dola 生图
     assert not sites.is_image_model("dola-seedream-5.0-pro")
@@ -156,12 +156,18 @@ def _patch(monkeypatch, tmp_path, dp, *, no_watermark=True):
     return state, got
 
 
-def test_doubao_image_uses_official_clean_url(monkeypatch, tmp_path):
+@pytest.mark.parametrize("model, display_name", [
+    ("doubao-seedream-5.0-flash", "Seedream 5.0 Flash"),
+    ("doubao-seedream-5.5", "Seedream 5.5"),
+])
+def test_doubao_image_uses_official_clean_url(monkeypatch, tmp_path, model, display_name):
     import image_gen
     dp = _FakeDP([{"content_block": [_creation("k1")]}])
     state, got = _patch(monkeypatch, tmp_path, dp)
-    res = image_gen.generate_image(account="d1", prompt="狐狸", model="doubao-seedream-5.0-flash",
+    res = image_gen.generate_image(account="d1", prompt="狐狸", model=model,
                                    cookie_state_path=state, ratio="16:9", output_dir=tmp_path)
+    ability = json.loads(dp.hooked["chat_ability"]["ability_param"])
+    assert ability["ability_param"]["model"] == display_name
     assert dp.wm_calls == [{"uri": ["k1"]}]
     assert got == ["https://cdn/k1~cgen_wm0"]
     assert res["unwatermarked"] is True and res["ratio"] == "16:9" and len(res["images"]) == 1
@@ -249,3 +255,83 @@ def test_pool_image_without_site_accounts(tmp_path, monkeypatch):
     bp = _pool(tmp_path, monkeypatch, doubao=())
     with pytest.raises(RuntimeError, match="没有能生图的豆包号"):
         _run(bp.generate_image("猫", "doubao-seedream-5.0-pro"))
+
+
+@pytest.mark.parametrize("path, response_format", [
+    ("/v1/images/generations", "url"),
+    ("/v1/images/edits", "b64_json"),
+])
+def test_image_api_records_tasks_and_keeps_video_listing_separate(monkeypatch, tmp_path, path, response_format):
+    import httpx
+    import server
+    from store import TaskStore
+
+    db_path = str(tmp_path / "tasks.db")
+    task_store = TaskStore(db_path)
+    monkeypatch.setattr(server, "store", task_store)
+    monkeypatch.setattr(server, "_auth", lambda key: {"api_key_name": "image test"})
+    monkeypatch.setattr(server, "_admin_auth", lambda key: None)
+    monkeypatch.setattr(config, "DOWNLOAD_DIR", str(tmp_path))
+    image_file = tmp_path / "img_test_output.png"
+    image_file.write_bytes(b"image bytes")
+    task_store.create("video_previous", "seedance-2.5", "previous video", "16:9", 5)
+    task_store.update("video_previous", status="completed")
+
+    async def generate(prompt, model, *, on_account_try, **kwargs):
+        on_account_try("test-account")
+        rows = (await server.admin_tasks(q="sample prompt"))["tasks"]
+        assert len(rows) == 1
+        assert rows[0]["status"] == "processing" and rows[0]["account"] == "test-account"
+        deleted = await server.admin_task_delete_batch(server.BatchIds(ids=[rows[0]["id"]]))
+        assert deleted["deleted"] == []
+        assert task_store.pending_task_count() == 0
+        return {"account": "test-account", "model": "Seedream 5.5", "images": [{"local_path": str(image_file)}]}
+
+    monkeypatch.setattr(server.pool, "generate_image", generate)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://test") as client:
+            response = await client.post(path, json={
+                "model": "doubao-seedream-5.5", "prompt": "sample prompt", "response_format": response_format,
+            })
+            assert response.status_code == 200 and response_format in response.json()["data"][0]
+            rows = (await client.get("/api/admin/tasks")).json()["tasks"]
+            image, video = rows
+            assert image["kind"] == "image" and image["status"] == "completed"
+            assert image["model"] == "doubao-seedream-5.5" and image["image_files"] == [image_file.name]
+            assert video["id"] == "video_previous"
+            found = (await client.get("/api/admin/tasks", params={"q": "seedream sample"})).json()["tasks"]
+            assert [row["id"] for row in found] == [image["id"]]
+            videos = (await client.get("/api/admin/videos")).json()["videos"]
+            assert [row["id"] for row in videos] == ["video_previous"]
+            assert TaskStore(db_path).get_image_task(image["id"])["status"] == "completed"
+            deleted = await client.post("/api/admin/tasks/delete-batch", json={"ids": [image["id"]]})
+            assert deleted.json()["deleted"] == [image["id"]]
+            assert not image_file.exists()
+
+    _run(run())
+
+
+def test_failed_and_interrupted_image_requests_remain_searchable(monkeypatch, tmp_path):
+    import server
+    from fastapi import HTTPException
+    from store import TaskStore
+
+    task_store = TaskStore(str(tmp_path / "tasks.db"))
+    monkeypatch.setattr(server, "store", task_store)
+
+    async def generate(*args, on_account_try, **kwargs):
+        on_account_try("test-account")
+        raise RuntimeError("example failure")
+
+    monkeypatch.setattr(server.pool, "generate_image", generate)
+    with pytest.raises(HTTPException) as error:
+        _run(server._generate_images({}, {"model": "doubao-seedream-5.5", "prompt": "failure sample"}))
+    row = task_store.search_image_tasks("failure", 50)[0]
+    assert error.value.status_code == 502 and "example failure" in row["error"]
+    assert row["status"] == "failed" and row["account"] == "test-account" and row["finished_at"]
+
+    task_store.create_image_task("img_pending", "doubao-seedream-5.5", "restart sample")
+    task_store.interrupt_image_tasks()
+    assert task_store.get_image_task("img_pending")["status"] == "failed"
+    assert task_store.pending_task_count() == 0

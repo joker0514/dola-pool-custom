@@ -2296,7 +2296,8 @@ class BrowserPool:
     async def generate_image(self, prompt: str, model: str, *, ratio: str | None = None,
                              size: str | None = None, n: int | None = None,
                              reference_image_paths: list[str] | None = None,
-                             max_attempts: int = 3, deadline: float | None = None) -> dict:
+                             max_attempts: int = 3, deadline: float | None = None,
+                             on_account_try=None) -> dict:
         """生图（只接豆包）：挑豆包的纯 API 号，失败换号（最多 max_attempts 个号）。
 
         生图额度和视频点数是否共用还没实测清楚，所以**不记视频点数、不按点数分组挑号**：
@@ -2327,6 +2328,8 @@ class BrowserPool:
                 account = free[0]["name"]
                 async with self._use_account(account, "generating"):
                     tried.append(account)
+                    if on_account_try:
+                        on_account_try(account)
                     probe = await self.probe_hello_async(account)
                     if not probe.get("ok"):
                         last_err = RuntimeError(f"{account} 派单前探测没过：{probe.get('reason') or probe.get('status')}")

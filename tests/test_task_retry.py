@@ -40,6 +40,7 @@ def test_retry_resubmits_with_the_original_parameters(srv, tmp_path):
     assert call["refs"] == [str(ref), "https://e.com/a.png"]
     assert call["execution_mode"] == "chat" and call["resolution"] == "1080p"
     assert call["reference_source"] == "ai_generated"
+    assert call["preserve_retry_references"] is True
     # 记在面板名下，不占原客户 Key 的用量和并发
     assert call["client"]["api_key_hash"] is None and "boss" in call["client"]["api_key_name"]
     assert server.store.get("video_new")["retry_of"] == "video_t1"

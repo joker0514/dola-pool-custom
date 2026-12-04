@@ -138,6 +138,7 @@ class PersistentSigner:
             errors="replace",
             bufsize=1,
             env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         threading.Thread(target=self._read_stdout,
                          args=(self._proc, self._queue, self._generation),
@@ -344,6 +345,7 @@ class PersistentSigner:
             encoding="utf-8",
             errors="replace",
             env={**os.environ, **self.env} if self.env else None,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode != 0:
             raise RuntimeError(

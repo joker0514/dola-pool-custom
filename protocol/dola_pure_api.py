@@ -498,6 +498,7 @@ def sign_url(url: str, *, method: str = "POST", headers: dict[str, str] | None =
         cwd=str(SCRIPT_DIR),
         encoding="utf-8",
         errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if proc.returncode != 0:
         raise DolaError(f"BDMS signer failed: {proc.stderr[:500]} {proc.stdout[:500]}")

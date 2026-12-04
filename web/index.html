@@ -162,7 +162,7 @@ a:hover{text-decoration:underline;text-underline-offset:3px}
 .top-menu{position:relative}
 .top-menu-list{position:fixed;z-index:95;min-width:168px;padding:4px;background:var(--surface);border:1px solid var(--border);
   border-radius:8px;box-shadow:var(--float)}
-.top-menu-list[hidden]{display:none}
+.top-menu-list[hidden],.top-menu-list button[hidden]{display:none}
 .top-menu-list button{display:block;width:100%;text-align:left;padding:8px 12px;border:0;border-radius:5px;background:transparent;
   font-size:13.5px;color:var(--text);cursor:pointer}
 .top-menu-list button:hover,.top-menu-list button:focus-visible{background:var(--hover);outline:none}
@@ -883,6 +883,7 @@ input[type=checkbox]:active{transform:scale(.88)}
       <button type="button" data-for="setStore" onclick="jumpSetting('setStore')">云存储</button>
       <button type="button" data-for="setPw" onclick="jumpSetting('setPw')">登录密码</button>
       <button type="button" data-for="setStress" onclick="jumpSetting('setStress')">压力测试</button>
+      <button type="button" id="windowsServiceNav" data-for="setWindows" onclick="jumpSetting('setWindows')" hidden>Windows 后台服务</button>
     </nav>
     <div id="settingsBody"></div>
     </div>
@@ -1349,13 +1350,14 @@ async function refreshTab(tab){
 /* ---- 设置页 ---- */
 let settingsStale=true;
 const SETTINGS_CARDS=[['setConc',h=>openConcurrencySettings(h)],['setW15',h=>openWork15Settings(h)],['setRt',h=>loadRuntimeCard(h)],
-  ['setRp',h=>openResponderSettings(h)],['setUp',h=>openUpscaleSettings(h)],['setStore',h=>openStorageSettings(h)],['setPw',h=>openPassword(h)],['setStress',h=>stressCard(h)]];
+  ['setRp',h=>openResponderSettings(h)],['setUp',h=>openUpscaleSettings(h)],['setStore',h=>openStorageSettings(h)],['setPw',h=>openPassword(h)],['setStress',h=>stressCard(h)],['setWindows',openWindowsService]];
 /** 进入设置页时才重画（自动刷新不会覆盖正在填写的内容） */
 async function loadSettings(force){
   if(!settingsStale&&!force)return;
   settingsStale=false;
   const body=q('#settingsBody');
-  body.innerHTML=SETTINGS_CARDS.map(([id])=>`<div class="set-card" id="${id}"><p class="hint">正在读取…</p></div>`).join('');
+  q('#windowsServiceNav').hidden=true;
+  body.innerHTML=SETTINGS_CARDS.map(([id])=>`<div class="set-card" id="${id}"${id==='setWindows'?' hidden':''}><p class="hint">正在读取…</p></div>`).join('');
   markSettingNav(SETTINGS_CARDS[0][0]);
   await Promise.all(SETTINGS_CARDS.map(([id,open])=>Promise.resolve().then(()=>open(q('#'+id))).catch(()=>{})));
 }
@@ -1368,7 +1370,7 @@ function markSettingNav(id){document.querySelectorAll('.set-index button').forEa
 /** 滚动时目录高亮视口上方三分之一处的那一项 */
 function settingNavOnScroll(){
   if(curTab!=='settings')return;
-  const cards=[...document.querySelectorAll('#settingsBody .set-card')];if(!cards.length)return;
+  const cards=[...document.querySelectorAll('#settingsBody .set-card:not([hidden])')];if(!cards.length)return;
   const line=innerHeight/3;let cur=cards[0].id;
   cards.forEach(c=>{if(c.getBoundingClientRect().top<=line)cur=c.id;});
   if(innerHeight+scrollY>=document.documentElement.scrollHeight-4)cur=cards[cards.length-1].id;
@@ -1570,6 +1572,56 @@ async function saveConcurrencySettings(){
   finally{if(button.isConnected){button.disabled=false;input.disabled=false;}}
 }
 
+const windowsServicePath='/api/admin/settings/windows-service';
+async function openWindowsService(host){
+  const health=await api('/health').catch(()=>null);
+  if(!host.isConnected||!health?.windows_service)return;
+  host.hidden=false;
+  q('#windowsServiceNav').hidden=false;
+  showIn(host,`<h2>Windows 后台服务</h2><p class="hint">正在读取启动设置…</p>`);
+  try{
+    const data=await api(windowsServicePath);
+    if(!host.isConnected)return;
+    showIn(host,`<h2>Windows 后台服务</h2>
+      <p class="hint">服务停止后，可在任务计划程序中运行 <code translate="no">DolaPoolLocal</code> 重新启动。</p>
+      <label class="sw-row"><span class="sw"><input type="checkbox" id="windowsAutostart" ${data.autostart?'checked':''} onchange="saveWindowsAutostart(this)"><i></i></span>登录 Windows 后自动启动</label>
+      <p class="hint" id="windowsServiceFeedback" role="status" aria-live="polite"></p>
+      <div class="row"><button class="btn btn-danger" id="stopWindowsService" onclick="endWindowsService(this)">结束后台服务</button></div>`);
+  }catch(e){
+    if(host.isConnected&&e.message!=='unauthorized')showIn(host,`<h2>Windows 后台服务</h2><p role="alert">${esc(e.message)}</p><button class="btn" onclick="openWindowsService(this.closest('.set-card'))">重试</button>`);
+  }
+}
+
+async function saveWindowsAutostart(input){
+  const stop=q('#stopWindowsService'),feedback=q('#windowsServiceFeedback');
+  const wanted=input.checked;
+  input.disabled=stop.disabled=true;
+  feedback.textContent='正在保存…';
+  try{
+    const data=await api(windowsServicePath,{method:'PATCH',body:{autostart:wanted}});
+    input.checked=data.autostart;
+    feedback.textContent='已保存';
+  }catch(e){
+    input.checked=!wanted;
+    feedback.textContent=e.message;
+  }finally{input.disabled=stop.disabled=false;}
+}
+
+async function endWindowsService(stop){
+  if(!await confirm('结束后台服务后，管理面板和 API 将暂时断开。确定停止？')||!stop.isConnected||stop.disabled)return;
+  const input=q('#windowsAutostart'),feedback=q('#windowsServiceFeedback');
+  input.disabled=stop.disabled=true;
+  try{
+    await api(windowsServicePath+'/stop',{method:'POST'});
+    autoRefresh=false;
+    q('#autoCk').checked=false;
+    q('#lastUpdate').textContent='后台服务正在停止';
+    feedback.textContent='后台服务正在停止';
+  }catch(e){
+    input.disabled=stop.disabled=false;
+    feedback.textContent=e.message;
+  }
+}
 
 /* ---- 面板一键更新：外部更新程序（systemd / Docker updater）换版本、重启、验证，失败自动回滚 ---- */
 let UPDATE_INFO=null,updatePollTimer=null,updateReloadAt=0,PAGE_VERSION=null;
@@ -4265,7 +4317,7 @@ async function delSelected(kind){
     const bound=proxyCache.filter(p=>SEL.proxies.has(p.id)).reduce((s,p)=>s+(p.account_count||0),0);
     if(bound)tip+='\n其中共绑定了 '+bound+' 个账号，删除后这些账号改回默认代理。';
   }
-  if(kind==='tasks')tip+='\n已完成任务的视频文件会一起删除，无法恢复。';
+  if(kind==='tasks')tip+='\n已完成任务的图片或视频会一起删除，无法恢复。';
   if(kind==='keys')tip+='\n用这些密钥的调用方会立即失效。';
   if(!await confirm(tip))return;
   const url={proxies:'/api/admin/proxies/delete-batch',tasks:'/api/admin/tasks/delete-batch',
@@ -4516,20 +4568,21 @@ async function loadTasks(){
   selPrune('tasks',r.tasks.filter(t=>!running(t)).map(t=>t.id));
   const rows=r.tasks.map(t=>[
     selBox('tasks',t.id,running(t),running(t)?'还在排队/生成中，不能删除':''),
-    '<span class="tiny" title="'+esc(t.id)+'">'+t.id.replace('video_','').slice(0,10)+'</span>',
+    '<span class="tiny" title="'+esc(t.id)+'">'+esc(t.id.replace(/^(?:video|img)_/,'').slice(0,10))+'</span>',
     '<span class="prompt" translate="no" title="'+esc(t.prompt||'')+'">'+esc(t.prompt||'')+'</span>'
       +'<button class="btn" style="margin-left:6px" onclick="openPrompt(\''+esc(t.id)+'\')">查看</button>',
     refCell(t)+(t.reference_source==='ai_generated'?'<div class="tiny task-source" title="调用方已声明参考图人物完全由 AI 生成；提交时附加来源说明">AI 素材</div>':''),
     accChain(t),
-    (t.duration||10)+'秒'+(Number(t.video_count)>1?' × '+t.video_count:'')+(t.mode?'<div class="tiny">'+esc(t.mode)+'</div>':''),
-    t.status==='failed'
+    t.kind==='image'?('图片<div class="tiny">'+noTr(t.model)+'</div>')
+      :((t.duration||10)+'秒'+(Number(t.video_count)>1?' × '+t.video_count:'')+(t.mode?'<div class="tiny">'+esc(t.mode)+'</div>':'')),
+    t.kind!=='image'&&t.status==='failed'
       ?'<button type="button" class="badge b-red st-btn" aria-haspopup="menu" aria-expanded="false" data-id="'+esc(t.id)+'"'
         +' onclick="toggleTaskMenu(this,event)" onkeydown="taskMenuBtnKey(event,this)">失败'
         +'<svg class="sub-caret" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5"/></svg></button>'
       :(sb[t.status]||'<span class="badge b-gray">'+esc(t.status)+'</span>'),
     costCell(t),
     fmt(t.created_at),
-    taskVideoCell(t),
+    t.kind==='image'?taskImageCell(t):taskVideoCell(t),
     // 报错原文完整展示（含换行）：不再 slice(0,30)，上游「内容审核不合规 / 肖像保护 / 侵权」
     // 这类话术要能一眼看全。
     retryOfNote(t)+queueNote(t)+recoverNote(t)+upstreamNote(t)+attemptHistory(t)+(t.error
@@ -4537,8 +4590,17 @@ async function loadTasks(){
       :((t.recover_state||t.upstream_note||queueNote(t)||t.retry_of)?'':'<span class="tiny">—</span>'))
   ]);
   q('#tasksTable').innerHTML=table(
-    [selAllBox('tasks'),'ID','提示词','参考图','账号','时长','状态','耗时','创建时间','视频','报错/备注'],rows);
+    [selAllBox('tasks'),'ID','提示词','参考图','账号','类型 / 时长','状态','耗时','创建时间','生成结果','报错/备注'],rows);
   selUpdate('tasks');
+}
+
+function taskImageCell(t){
+  if(!t.image_files?.length)return '—';
+  return t.image_files.map((name,index)=>{
+    const url='/videos/'+encodeURIComponent(name);
+    return '<a href="'+url+'" target="_blank" rel="noopener">打开图片'
+      +(t.image_files.length>1?' '+(index+1):'')+'</a>';
+  }).join(' ');
 }
 
 function refThumbs(t){
@@ -4556,8 +4618,8 @@ function showThumb(url){q('#thumbImg').src=url;show('thumbModal');}
 
 function openPrompt(id){
   const t=TASK_MAP[id]||{};
-  q('#promptMeta').innerHTML=esc(id)+' · '+esc(pubModel(t.model))+' · '+(t.duration||10)+'秒 · '
-    +(t.api_key_name?('客户 '+noTr(t.api_key_name)):'');
+  q('#promptMeta').innerHTML=esc(id)+' · '+esc(pubModel(t.model))+' · '
+    +(t.kind==='image'?'图片':(t.duration||10)+'秒')+(t.api_key_name?(' · 客户 '+noTr(t.api_key_name)):'');
   q('#promptBody').textContent=(t.prompt&&String(t.prompt).length)?t.prompt:'（空提示词）';
   q('#promptCopyBtn').textContent='复制';
   show('promptModal');

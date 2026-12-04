@@ -41,6 +41,25 @@ class TaskStore:
             )
             self._conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS image_tasks (
+                    id TEXT PRIMARY KEY,
+                    model TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    api_key_name TEXT,
+                    account TEXT,
+                    status TEXT NOT NULL,
+                    error TEXT,
+                    created_at REAL NOT NULL,
+                    started_at REAL NOT NULL,
+                    finished_at REAL,
+                    reference_thumbs TEXT,
+                    image_files TEXT
+                )
+                """
+            )
+            self._conn.execute("CREATE INDEX IF NOT EXISTS image_tasks_created ON image_tasks(created_at DESC)")
+            self._conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS tasks (
                     id TEXT PRIMARY KEY,
                     model TEXT,
@@ -387,6 +406,41 @@ class TaskStore:
             row = self._conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         return dict(row) if row else None
 
+    def create_image_task(self, task_id: str, model: str, prompt: str, api_key_name: str = "") -> None:
+        fields = self._clamp_fields({"model": model, "prompt": prompt, "api_key_name": api_key_name})
+        now = time.time()
+        with _LOCK, self._conn:
+            self._conn.execute(
+                "INSERT INTO image_tasks (id, model, prompt, api_key_name, status, created_at, started_at)"
+                " VALUES (?, ?, ?, ?, 'processing', ?, ?)",
+                (task_id, fields["model"], fields["prompt"], fields["api_key_name"], now, now),
+            )
+
+    def update_image_task(self, task_id: str, **fields) -> None:
+        fields = self._clamp_fields(fields)
+        columns = ", ".join(f"{key}=?" for key in fields)
+        with _LOCK, self._conn:
+            self._conn.execute(
+                f"UPDATE image_tasks SET {columns} WHERE id=? AND finished_at IS NULL",
+                (*fields.values(), task_id),
+            )
+
+    def interrupt_image_tasks(self) -> None:
+        with _LOCK, self._conn:
+            self._conn.execute(
+                "UPDATE image_tasks SET status='failed', error=?, finished_at=? WHERE status='processing'",
+                ("服务重启，生图任务中断", time.time()),
+            )
+
+    def get_image_task(self, task_id: str) -> dict | None:
+        with _LOCK:
+            row = self._conn.execute("SELECT *, 'image' AS kind FROM image_tasks WHERE id=?", (task_id,)).fetchone()
+        return dict(row) if row else None
+
+    def delete_image_task(self, task_id: str) -> None:
+        with _LOCK, self._conn:
+            self._conn.execute("DELETE FROM image_tasks WHERE id=? AND finished_at IS NOT NULL", (task_id,))
+
     def delete_task(self, task_id: str) -> bool:
         """彻底删除一条任务记录（删除视频时连记录一并清理）。"""
         with _LOCK:
@@ -402,7 +456,7 @@ class TaskStore:
         if not retention_days or retention_days <= 0:
             return []
         cutoff = time.time() - float(retention_days) * 86400
-        with _LOCK:
+        with _LOCK, self._conn:
             rows = self._conn.execute(
                 "SELECT id, video_url, account, reference_thumbs, reference_images, work_video_results FROM tasks"
                 " WHERE status IN ('completed','failed')"
@@ -416,9 +470,12 @@ class TaskStore:
                     "DELETE FROM tasks WHERE id IN (%s)" % ",".join("?" for _ in chunk),
                     chunk,
                 )
-            if rows:
-                self._conn.commit()
-        return [dict(r) for r in rows]
+            images = self._conn.execute(
+                "SELECT id, reference_thumbs, image_files FROM image_tasks WHERE finished_at < ?",
+                (cutoff,),
+            ).fetchall()
+            self._conn.execute("DELETE FROM image_tasks WHERE finished_at < ?", (cutoff,))
+        return [dict(row) for row in (*rows, *images)]
 
     def vacuum(self) -> None:
         """回收删行后的空间（已结束任务清完库会膨胀，定期 VACUUM 才还盘）。"""
@@ -428,9 +485,12 @@ class TaskStore:
     def storage_stats(self) -> dict:
         """给 /health 用的存储概况，方便提前发现膨胀。"""
         with _LOCK:
-            count = self._conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+            count = self._conn.execute(
+                "SELECT (SELECT COUNT(*) FROM tasks) + (SELECT COUNT(*) FROM image_tasks)"
+            ).fetchone()[0]
             running = self._conn.execute(
-                "SELECT COUNT(*) FROM tasks WHERE status IN ('queued','processing')"
+                "SELECT (SELECT COUNT(*) FROM tasks WHERE status IN ('queued','processing'))"
+                " + (SELECT COUNT(*) FROM image_tasks WHERE status='processing')"
             ).fetchone()[0]
         size = 0
         for suffix in ("", "-wal", "-shm"):
@@ -675,21 +735,28 @@ class TaskStore:
             self._conn.commit()
         return recovered
 
-    SEARCH_COLUMNS = ("id", "prompt", "account", "api_key_name", "status", "model", "error",
-                      "attempted_accounts", "conversation_id")
+    IMAGE_SEARCH_COLUMNS = ("id", "prompt", "account", "api_key_name", "status", "model", "error")
+    SEARCH_COLUMNS = IMAGE_SEARCH_COLUMNS + ("attempted_accounts", "conversation_id")
 
     def search_tasks(self, q: str, limit: int = 50, status: str | None = None) -> list:
         """管理面板搜索：空格分隔的每个词都要在任务的某一列里出现（不区分大小写），查整个历史。"""
+        return self._search_task_rows(q, limit, status, table="tasks", columns=self.SEARCH_COLUMNS)
+
+    def search_image_tasks(self, q: str, limit: int) -> list[dict]:
+        rows = self._search_task_rows(q, limit, None, table="image_tasks", columns=self.IMAGE_SEARCH_COLUMNS)
+        return [{**row, "kind": "image"} for row in rows]
+
+    def _search_task_rows(self, q, limit, status, *, table, columns):
         terms = [t for t in str(q or "").split() if t][:8]
         where, args = [], []
         for term in terms:
             like = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-            where.append("(" + " OR ".join(f"COALESCE({c}, '') LIKE ? ESCAPE '\\'" for c in self.SEARCH_COLUMNS) + ")")
-            args.extend([like] * len(self.SEARCH_COLUMNS))
+            where.append("(" + " OR ".join(f"COALESCE({c}, '') LIKE ? ESCAPE '\\'" for c in columns) + ")")
+            args.extend([like] * len(columns))
         if status:
             where.append("status=?")
             args.append(status)
-        sql = "SELECT * FROM tasks" + (" WHERE " + " AND ".join(where) if where else "")
+        sql = f"SELECT * FROM {table}" + (" WHERE " + " AND ".join(where) if where else "")
         sql += " ORDER BY created_at DESC LIMIT ?"
         with _LOCK:
             rows = self._conn.execute(sql, (*args, int(limit))).fetchall()
